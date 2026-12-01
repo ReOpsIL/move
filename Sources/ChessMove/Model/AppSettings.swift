@@ -7,6 +7,8 @@ struct PuzzleLevel: Identifiable, Hashable {
     let name: String
     let range: ClosedRange<Int>
     var label: String { "\(name) (\(range.lowerBound)–\(range.upperBound == 3200 ? "2800+" : String(range.upperBound)))" }
+    /// Starting rating for someone who picked this level.
+    var seedRating: Double { Double(range.lowerBound + 150) }
 
     static let all: [PuzzleLevel] = [
         .init(id: 0, name: "Beginner", range: 600...1099),
@@ -73,12 +75,28 @@ final class AppSettings: ObservableObject {
     @Published var boardSize: Double { didSet { d.set(boardSize, forKey: "boardSize") } }
     static let boardSizeRange: ClosedRange<Double> = 340...820
 
+    // Learning
+    /// Bring missed puzzles back after 1, 3, 7 and 21 days.
+    @Published var reviewMissed: Bool { didSet { d.set(reviewMissed, forKey: "reviewMissed") } }
+    /// Pick puzzles near the user's own rating instead of a fixed level.
+    @Published var adaptiveLevel: Bool { didSet { d.set(adaptiveLevel, forKey: "adaptiveLevel") } }
+    /// Prefer puzzles with themes the user misses most.
+    @Published var focusWeakThemes: Bool { didSet { d.set(focusWeakThemes, forKey: "focusWeakThemes") } }
+    /// After a wrong move, play the opponent's reply before taking it back.
+    @Published var showRefutation: Bool { didSet { d.set(showRefutation, forKey: "showRefutation") } }
+    /// Wrong moves allowed before the answer is shown. 0 = unlimited.
+    @Published var maxMistakes: Int { didSet { d.set(maxMistakes, forKey: "maxMistakes") } }
+    /// Puzzles to complete per day. 0 = no goal.
+    @Published var dailyGoal: Int { didSet { d.set(dailyGoal, forKey: "dailyGoal") } }
+
     private init() {
         d.register(defaults: [
             "level": 2, "engineStrength": 1, "puzzlesPerDay": 4,
             "activeFromHour": 9, "activeToHour": 21, "boardTheme": 0,
             "sounds": true, "showCoordinates": true, "acceptEngineAlternatives": true,
             "customEnginePath": "", "boardSize": 400.0,
+            "reviewMissed": true, "adaptiveLevel": true, "focusWeakThemes": true,
+            "showRefutation": true, "maxMistakes": 3, "dailyGoal": 3,
         ])
         level = d.integer(forKey: "level")
         engineStrength = d.integer(forKey: "engineStrength")
@@ -91,11 +109,20 @@ final class AppSettings: ObservableObject {
         acceptEngineAlternatives = d.bool(forKey: "acceptEngineAlternatives")
         customEnginePath = d.string(forKey: "customEnginePath") ?? ""
         boardSize = min(max(d.double(forKey: "boardSize"), Self.boardSizeRange.lowerBound), Self.boardSizeRange.upperBound)
+        reviewMissed = d.bool(forKey: "reviewMissed")
+        adaptiveLevel = d.bool(forKey: "adaptiveLevel")
+        focusWeakThemes = d.bool(forKey: "focusWeakThemes")
+        showRefutation = d.bool(forKey: "showRefutation")
+        maxMistakes = max(0, d.integer(forKey: "maxMistakes"))
+        dailyGoal = max(0, d.integer(forKey: "dailyGoal"))
     }
 
     var puzzleLevel: PuzzleLevel { PuzzleLevel.all[max(0, min(level, PuzzleLevel.all.count - 1))] }
     var strength: EngineStrength { EngineStrength.all[max(0, min(engineStrength, EngineStrength.all.count - 1))] }
     var theme: BoardTheme { BoardTheme(rawValue: boardTheme) ?? .brown }
+
+    /// The user's rating, or the chosen level's starting rating before any rated puzzle.
+    func playerRating(_ stats: Stats) -> Int { Int((stats.rating ?? puzzleLevel.seedRating).rounded()) }
 
     // MARK: Launch at login
 
@@ -109,43 +136,5 @@ final class AppSettings: ObservableObject {
                 NSLog("Launch at login change failed: \(error)")
             }
         }
-    }
-}
-
-@MainActor
-final class Stats: ObservableObject {
-    static let shared = Stats()
-    private let d = UserDefaults.standard
-
-    @Published private(set) var solved: Int
-    @Published private(set) var failed: Int
-    @Published private(set) var skipped: Int
-    @Published private(set) var streak: Int
-    @Published private(set) var bestStreak: Int
-    private(set) var seen: Set<String>
-
-    private init() {
-        solved = d.integer(forKey: "stats.solved")
-        failed = d.integer(forKey: "stats.failed")
-        skipped = d.integer(forKey: "stats.skipped")
-        streak = d.integer(forKey: "stats.streak")
-        bestStreak = d.integer(forKey: "stats.bestStreak")
-        seen = Set(d.stringArray(forKey: "stats.seen") ?? [])
-    }
-
-    func recordSolved() { solved += 1; streak += 1; bestStreak = max(bestStreak, streak); save() }
-    func recordFailed() { failed += 1; streak = 0; save() }
-    func recordSkipped() { skipped += 1; save() }
-    func markSeen(_ id: String) { seen.insert(id); save() }
-    func forgetSeen() { seen.removeAll(); save() }
-    func reset() { solved = 0; failed = 0; skipped = 0; streak = 0; bestStreak = 0; seen = []; save() }
-
-    private func save() {
-        d.set(solved, forKey: "stats.solved")
-        d.set(failed, forKey: "stats.failed")
-        d.set(skipped, forKey: "stats.skipped")
-        d.set(streak, forKey: "stats.streak")
-        d.set(bestStreak, forKey: "stats.bestStreak")
-        d.set(Array(seen), forKey: "stats.seen")
     }
 }

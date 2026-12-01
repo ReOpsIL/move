@@ -12,6 +12,7 @@ let package = Package(
             path: "Sources/ChessMove"
         ),
         .testTarget(name: "ChessCoreTests", dependencies: ["ChessCore"], path: "Tests/ChessCoreTests"),
+        .testTarget(name: "ChessMoveTests", dependencies: ["ChessMove", "ChessCore"], path: "Tests/ChessMoveTests"),
     ],
     swiftLanguageModes: [.v5]
 )

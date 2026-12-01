@@ -76,6 +76,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Show Puzzle", action: #selector(menuShow), keyEquivalent: "").target = self
         menu.addItem(withTitle: "New Puzzle", action: #selector(menuNew), keyEquivalent: "n").target = self
         menu.addItem(.separator())
+        var summary = settings.dailyGoal > 0 ? "Today: \(stats.completedToday)/\(settings.dailyGoal)" : "Today: \(stats.completedToday)"
+        if stats.dayStreak > 1 { summary += " · \(stats.dayStreak)-day streak" }
+        if settings.reviewMissed, stats.reviewsDue > 0 { summary += " · \(stats.reviewsDue) to review" }
+        let summaryItem = NSMenuItem(title: summary, action: nil, keyEquivalent: "")
+        summaryItem.isEnabled = false
+        menu.addItem(summaryItem)
         if let next = scheduler.nextFire, settings.puzzlesPerDay > 0 {
             let f = DateFormatter()
             f.dateStyle = .none
@@ -194,8 +200,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let view = SettingsView(settings: settings, engine: engine, scheduler: scheduler, stats: stats, store: store,
                                     onLevelChanged: { [weak self] in
                                         guard let self else { return }
-                                        if let p = self.session.puzzle, self.settings.puzzleLevel.range.contains(p.rating) { return }
-                                        self.session.loadNext()
+                                        if !self.settings.adaptiveLevel, let p = self.session.puzzle,
+                                           self.settings.puzzleLevel.range.contains(p.rating) { return }
+                                        self.session.loadNext(allowReview: false)
                                     })
             let hosting = NSHostingController(rootView: view)
             hosting.sizingOptions = .preferredContentSize

@@ -116,6 +116,7 @@ struct PuzzleView: View {
                     .font(Ink.eyebrow)
                     .tracking(1.4)
                     .foregroundStyle(Ink.accent)
+                    .lineLimit(1)
                 HStack(spacing: 10) {
                     if session.puzzle != nil { sideDisc(session.userColor, size: 26) }
                     Text(title)
@@ -125,6 +126,8 @@ struct PuzzleView: View {
                 Text(subtitle)
                     .font(.system(size: 13))
                     .foregroundStyle(Ink.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
             Spacer()
             HStack(spacing: 6) {
@@ -139,10 +142,13 @@ struct PuzzleView: View {
         }
     }
 
+    private var levelName: String { settings.adaptiveLevel ? "Auto" : settings.puzzleLevel.name }
+
     private var eyebrow: String {
-        let level = settings.puzzleLevel.name.uppercased()
-        guard let p = session.puzzle else { return "CHESS MOVE · \(level)" }
-        return "PUZZLE · \(level) · \(p.rating)"
+        guard let p = session.puzzle else { return "CHESS MOVE · \(levelName.uppercased())" }
+        if session.isRetry { return "RETRY · \(p.rating)" }
+        if session.isReview { return "REVIEW · \(p.rating)" }
+        return "PUZZLE · \(levelName.uppercased()) · \(p.rating)"
     }
 
     private var title: String {
@@ -152,8 +158,25 @@ struct PuzzleView: View {
 
     private var subtitle: String {
         guard let p = session.puzzle else { return "A fresh puzzle, whenever you like" }
+        if session.isFinished {
+            // Name the pattern once it's over, so the idea sticks to the position.
+            var parts = Array(p.patternLabels.prefix(2))
+            if let r = session.ratingChange {
+                parts.append("your rating \(r.rating) (\(r.delta >= 0 ? "+" : "−")\(abs(r.delta)))")
+            } else if session.isRetry {
+                parts.append("retry, not counted")
+            } else if session.outcome != .clean, settings.reviewMissed {
+                parts.append("back for review tomorrow")
+            }
+            if !parts.isEmpty {
+                let text = parts.joined(separator: " · ")
+                return text.prefix(1).uppercased() + text.dropFirst()
+            }
+        }
         let n = p.moves.count / 2
-        return "From a real game · \(n) move\(n == 1 ? "" : "s") to find"
+        let moves = "\(n) move\(n == 1 ? "" : "s") to find"
+        if session.isReview && !session.isRetry { return "You missed this one before · \(moves)" }
+        return "From a real game · \(moves)"
     }
 
     // MARK: Board
@@ -175,17 +198,12 @@ struct PuzzleView: View {
                     .buttonStyle(PrimaryCircleStyle())
                     .keyboardShortcut(.defaultAction)
                     .help("Next puzzle (Return)")
-                if let p = session.puzzle {
-                    Link(destination: p.lichessURL) { Image(systemName: "arrow.up.right") }
-                        .buttonStyle(SecondaryCircleStyle())
-                        .help("Open on Lichess")
-                }
             } else {
                 Button { session.hint() } label: { Image(systemName: "lightbulb.fill") }
                     .buttonStyle(PrimaryCircleStyle())
                     .keyboardShortcut("h", modifiers: [])
                     .disabled(!session.canInteract)
-                    .help("Hint (H). Press twice for an arrow")
+                    .help("Hint (H). Each press tells you more: theme, piece, then the move")
                 Button { session.showAnswer() } label: { Image(systemName: "eye") }
                     .buttonStyle(SecondaryCircleStyle())
                     .keyboardShortcut("a", modifiers: [])
@@ -198,6 +216,9 @@ struct PuzzleView: View {
                     Text(statusTitle)
                         .font(Ink.title(26))
                         .foregroundStyle(statusColor)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                        .fixedSize(horizontal: false, vertical: true) // shrink for width only, never for height
                     if case .thinking = session.feedback {
                         ProgressView().controlSize(.small).tint(Ink.accent)
                     }
@@ -206,22 +227,55 @@ struct PuzzleView: View {
                     .font(.system(size: 12, design: session.isFinished ? .monospaced : .default))
                     .foregroundStyle(Ink.secondary)
                     .lineLimit(2)
+                    .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
             .frame(height: 54, alignment: .leading)
             .animation(.easeOut(duration: 0.15), value: session.feedback)
             Spacer(minLength: 0)
+
+            if session.isFinished {
+                HStack(spacing: 6) {
+                    Button { session.step(-1) } label: { Image(systemName: "chevron.left") }
+                        .buttonStyle(IconStyle())
+                        .keyboardShortcut(.leftArrow, modifiers: [])
+                        .disabled(!session.canStepBack)
+                        .opacity(session.canStepBack ? 1 : 0.35)
+                        .help("Step back through the solution (←)")
+                    Button { session.step(1) } label: { Image(systemName: "chevron.right") }
+                        .buttonStyle(IconStyle())
+                        .keyboardShortcut(.rightArrow, modifiers: [])
+                        .disabled(!session.canStepForward)
+                        .opacity(session.canStepForward ? 1 : 0.35)
+                        .help("Step forward (→)")
+                    if let p = session.puzzle {
+                        Link(destination: p.lichessURL) { Image(systemName: "arrow.up.right") }
+                            .buttonStyle(IconStyle())
+                            .help("Open on Lichess")
+                    }
+                }
+            }
         }
     }
 
     private var statusTitle: String {
+        if session.isFinished {
+            if session.revealed { return "Solution" }
+            switch session.outcome {
+            case .helped: return "Solved with a hint"
+            case .failed: return "Solved after a miss"
+            default: return "Solved"
+            }
+        }
         switch session.feedback {
         case .none: return "Ready"
         case .info: return session.state == .opponentMoving ? "\(opponent) moves…" : "\(me)'s move"
         case .thinking: return "Checking"
         case .ok: return session.state == .opponentMoving ? "OK · \(opponent) replies" : "OK · \(me) again"
-        case .notOK: return "Not OK"
+        case .notOK:
+            if let left = session.triesLeft, left > 0 { return "Not OK · \(left) \(left == 1 ? "try" : "tries") left" }
+            return "Not OK"
         case .solved: return "Solved"
         case .failed: return "Solution"
         }
@@ -242,6 +296,10 @@ struct PuzzleView: View {
     }
 
     private var statusColor: Color {
+        if session.isFinished {
+            if session.revealed { return Ink.accent }
+            return session.outcome == .clean ? Ink.good : Ink.text
+        }
         switch session.feedback {
         case .ok, .solved: return Ink.good
         case .notOK: return Ink.bad
@@ -251,7 +309,11 @@ struct PuzzleView: View {
     }
 
     private var statusDetail: String {
-        if session.isFinished, let line = session.solutionLine { return line }
+        if session.isFinished, let line = session.solutionLine {
+            // Solved another way: show both lines so the user can compare.
+            if let book = session.bookLine, book != line { return "You   \(line)\nBook  \(book)" }
+            return line
+        }
         switch session.feedback {
         case .none: return ""
         case .info(let s), .thinking(let s), .ok(let s), .notOK(let s), .solved(let s), .failed(let s): return s
@@ -260,35 +322,69 @@ struct PuzzleView: View {
 
     // MARK: Levels
 
-    private var levelChips: some View {
-        ViewThatFits(in: .horizontal) {
-            chipRow
-            Menu {
-                ForEach(PuzzleLevel.all) { lvl in
-                    Button(lvl.label) {
-                        settings.level = lvl.id
-                        session.loadNext()
-                    }
-                }
-            } label: {
-                Text("Level: \(settings.puzzleLevel.name)")
+    private func choose(_ lvl: PuzzleLevel) {
+        guard settings.adaptiveLevel || lvl.id != settings.level else { return }
+        settings.adaptiveLevel = false
+        settings.level = lvl.id
+        session.loadNext(allowReview: false)
+    }
+
+    private func chooseAuto() {
+        guard !settings.adaptiveLevel else { return }
+        settings.adaptiveLevel = true
+        session.loadNext(allowReview: false)
+    }
+
+    private var levelMenuItems: some View {
+        Group {
+            Button("Auto (follows your rating, now \(settings.playerRating(stats)))") { chooseAuto() }
+            Divider()
+            ForEach(PuzzleLevel.all) { lvl in
+                Button(lvl.label) { choose(lvl) }
             }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .buttonStyle(ChipStyle(selected: true))
+        }
+    }
+
+    @ViewBuilder
+    private var levelChips: some View {
+        if settings.adaptiveLevel {
+            // Auto: one chip with the user's rating, and a menu to go back to a fixed level.
+            HStack(spacing: 10) {
+                Text(verbatim: "Auto · \(settings.playerRating(stats))")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Ink.text)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(Ink.accent.opacity(0.14)))
+                    .overlay(Capsule().strokeBorder(Ink.accent, lineWidth: 1))
+                    .help("Puzzles are picked near your rating, which moves with your results")
+                Text("Difficulty follows your results")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Ink.tertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Menu { levelMenuItems } label: { Text("Pick a level") }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Choose a fixed level instead")
+            }
+        } else {
+            ViewThatFits(in: .horizontal) {
+                chipRow
+                Menu { levelMenuItems } label: { Text("Level: \(settings.puzzleLevel.name)") }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+            }
+            .contextMenu { Button("Auto (follows your rating)") { chooseAuto() } }
         }
     }
 
     private var chipRow: some View {
         HStack(spacing: 6) {
             ForEach(PuzzleLevel.all) { lvl in
-                Button(lvl.name) {
-                    guard lvl.id != settings.level else { return }
-                    settings.level = lvl.id
-                    session.loadNext()
-                }
-                .buttonStyle(ChipStyle(selected: lvl.id == settings.level))
-                .help(lvl.label)
+                Button(lvl.name) { choose(lvl) }
+                    .buttonStyle(ChipStyle(selected: lvl.id == settings.level))
+                    .help(lvl.label)
             }
         }
     }
@@ -302,20 +398,36 @@ struct PuzzleView: View {
                     .buttonStyle(LinkStyle())
                     .keyboardShortcut("s", modifiers: [])
                     .help("Skip to another puzzle (S)")
+            } else if session.outcome != .clean {
+                Button("Retry") { session.retry() }
+                    .buttonStyle(LinkStyle())
+                    .keyboardShortcut("r", modifiers: [])
+                    .help("Try this puzzle again from the start (R). Not counted")
             }
             Button("Close") { onClose() }
                 .buttonStyle(LinkStyle())
             Spacer()
             HStack(spacing: 12) {
+                if settings.dailyGoal > 0 { goalStat }
                 stat("checkmark", stats.solved, "Solved cleanly")
-                stat("xmark", stats.failed, "Missed or needed help")
-                stat("flame", stats.streak, "Streak (best \(stats.bestStreak))")
+                stat("xmark", stats.failed, "Missed (wrong move or answer shown) · \(stats.helped) more solved with a hint")
+                stat("flame", stats.dayStreak, "Days in a row with a puzzle · best clean run \(stats.bestStreak)")
                 Circle()
                     .fill(engine.isAvailable ? Ink.good : Ink.accent)
                     .frame(width: 6, height: 6)
                     .help(engine.status)
             }
         }
+    }
+
+    private var goalStat: some View {
+        let done = stats.completedToday, goal = settings.dailyGoal
+        return HStack(spacing: 4) {
+            Image(systemName: done >= goal ? "checkmark.circle.fill" : "target").font(.system(size: 10, weight: .semibold))
+            Text(verbatim: "\(done)/\(goal)").font(.system(size: 12, weight: .medium).monospacedDigit())
+        }
+        .foregroundStyle(done >= goal ? Ink.good : Ink.secondary)
+        .help(done >= goal ? "Daily goal reached" : "Today's goal: \(goal) puzzles")
     }
 
     private func stat(_ icon: String, _ value: Int, _ help: String) -> some View {

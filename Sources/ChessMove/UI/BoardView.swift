@@ -21,7 +21,7 @@ struct BoardView: View {
                 moveDots(sq)
                 pieces(sq)
                 if let arrow = session.arrow { ArrowShape(from: center(arrow.from, sq), to: center(arrow.to, sq), width: sq * 0.17)
-                    .fill(Color.orange.opacity(0.85))
+                    .fill((session.arrowIsThreat ? Color.red : Color.orange).opacity(0.85))
                     .allowsHitTesting(false)
                 }
                 if session.pendingPromotion != nil { promotionPicker(sq) }

@@ -26,13 +26,19 @@ enum Snapshot {
         window.setFrameOrigin(NSPoint(x: -5000, y: -5000))
         window.orderFrontRegardless()
 
+        // SNAPSHOT_WAIT: seconds to wait after each action (default 4); shorten it to catch a mid-animation frame.
+        let wait = ProcessInfo.processInfo.environment["SNAPSHOT_WAIT"].flatMap(Double.init) ?? 4
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(2))
             for uci in moves {
                 if uci == "hint" { session.hint() }
                 else if uci == "answer" { session.showAnswer() }
+                else if uci == "retry" { session.retry() }
+                else if uci == "back" { session.step(-1) }
+                else if uci == "forward" { session.step(1) }
+                else if uci == "next" { session.loadNext() }
                 else if let m = ChessCoreMove(uci) { session.attempt(from: m.from, to: m.to) }
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(wait))
             }
             hosting.frame = NSRect(origin: .zero, size: hosting.fittingSize)
             window.setContentSize(hosting.frame.size)
@@ -41,7 +47,7 @@ enum Snapshot {
                 hosting.cacheDisplay(in: hosting.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
             }
-            print("snapshot: puzzle \(session.puzzle?.id ?? "-") moves \(session.puzzle?.moves.map(\.uci) ?? []) state \(session.state) feedback \(session.feedback)")
+            print("snapshot: puzzle \(session.puzzle?.id ?? "-") moves \(session.puzzle?.moves.map(\.uci) ?? []) state \(session.state) feedback \(session.feedback) outcome \(String(describing: session.outcome)) review \(session.isReview) rating \(String(describing: session.ratingChange))")
             NSApp.terminate(nil)
         }
     }

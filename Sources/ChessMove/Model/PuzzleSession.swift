@@ -41,7 +41,21 @@ final class PuzzleSession: ObservableObject {
     @Published private(set) var feedback: Feedback = .none
     @Published private(set) var state: State = .idle
     @Published private(set) var solutionLine: String?
+    /// The puzzle's own line, shown next to the user's when they solved it another way.
+    @Published private(set) var bookLine: String?
     @Published var pendingPromotion: Move?
+    /// The arrow shows the opponent's punishing reply rather than a hint.
+    @Published private(set) var arrowIsThreat = false
+    /// A missed puzzle that came back for review.
+    @Published private(set) var isReview = false
+    /// The same puzzle again after finishing it; results aren't recorded.
+    @Published private(set) var isRetry = false
+    @Published private(set) var outcome: Outcome?
+    @Published private(set) var revealed = false
+    @Published private(set) var ratingChange: RatingChange?
+    @Published private(set) var mistakes = 0
+    /// Number of plies shown while stepping through a finished puzzle.
+    @Published private(set) var reviewPly = 0
 
     let settings: AppSettings
     let engine: EngineService
@@ -50,13 +64,16 @@ final class PuzzleSession: ObservableObject {
 
     private var setupPosition: Position?
     private var played: [Move] = []
+    /// Board after each ply (`frames[0]` is the starting position), so moves can be taken back and replayed.
+    private var frames: [(pieces: [BoardPiece], position: Position)] = []
     private var index = 0          // next book move index in puzzle.moves
     private var offBook = false    // user found an engine-approved alternative; engine now plays the opponent
     private var userMovesLeft = 0
     private var hadMistake = false
     private var usedHelp = false
     private var resultRecorded = false
-    private var hintLevel = 0
+    private var hintLevel = 0       // 1 theme, 2 piece, 3 arrow
+    private var themeHintShown = false
     private var nextPieceID = 0
     private var generation = 0
 
@@ -71,23 +88,42 @@ final class PuzzleSession: ObservableObject {
     var isFinished: Bool { if case .finished = state { return true }; return false }
     var isInProgress: Bool { puzzle != nil && !isFinished }
     var canInteract: Bool { state == .awaitingUser }
+    /// Wrong moves left before the answer is shown; nil when there is no limit.
+    var triesLeft: Int? { settings.maxMistakes > 0 ? max(0, settings.maxMistakes - mistakes) : nil }
+    var canStepBack: Bool { isFinished && reviewPly > 1 }
+    var canStepForward: Bool { isFinished && reviewPly < played.count }
 
     // MARK: Loading
 
-    func loadNext() {
-        guard let p = store.random(in: settings.puzzleLevel.range, excluding: stats.seen) else {
+    /// Loads the next puzzle: a due review first (unless `allowReview` is false), otherwise a fresh one.
+    func loadNext(allowReview: Bool = true) {
+        let pick = store.next(history: stats.history,
+                              levelRange: settings.puzzleLevel.range,
+                              rating: settings.adaptiveLevel ? settings.playerRating(stats) : nil,
+                              reviews: settings.reviewMissed && allowReview,
+                              weakThemes: settings.focusWeakThemes,
+                              excluding: puzzle?.id)
+        guard let pick else {
             feedback = .info("No puzzles available for this level.")
             return
         }
-        load(p)
+        load(pick.puzzle, review: pick.isReview)
     }
 
-    func load(_ p: Puzzle) {
+    /// Starts the finished puzzle again from the beginning. Nothing is recorded this time.
+    func retry() {
+        guard isFinished, let puzzle else { return }
+        load(puzzle, review: isReview, retry: true)
+    }
+
+    func load(_ p: Puzzle, review: Bool = false, retry: Bool = false) {
         generation += 1
         let gen = generation
         guard let pos = Position(fen: p.fen) else { return }
-        stats.markSeen(p.id)
+        if !retry { stats.markSeen(p.id) }
         puzzle = p
+        isReview = review
+        isRetry = retry
         position = pos
         orientation = pos.sideToMove.opposite
         resetPieces(from: pos)
@@ -95,10 +131,19 @@ final class PuzzleSession: ObservableObject {
         selected = nil
         hintSquare = nil
         arrow = nil
+        arrowIsThreat = false
         flash = nil
         pendingPromotion = nil
         solutionLine = nil
+        bookLine = nil
+        outcome = nil
+        revealed = false
+        ratingChange = nil
+        mistakes = 0
+        reviewPly = 0
+        themeHintShown = false
         played = []
+        frames = [(pieces, pos)]
         index = 0
         offBook = false
         userMovesLeft = p.moves.count / 2
@@ -132,6 +177,7 @@ final class PuzzleSession: ObservableObject {
         hintLevel = 0
         hintSquare = nil
         arrow = nil
+        arrowIsThreat = false
         if let message { feedback = .info(message) }
     }
 
@@ -155,13 +201,44 @@ final class PuzzleSession: ObservableObject {
             if let promo = m.promotion { pcs[i].piece = Piece(promo, mover.color) }
         }
         let capture = before.isCapture(m)
+        let after = before.applying(m)
         withAnimation(.easeInOut(duration: 0.22)) {
             pieces = pcs
-            position = before.applying(m)
+            position = after
             lastMove = m
         }
         played.append(m)
+        frames.append((pcs, after))
         if sound { play(capture ? "Pop" : "Tink") }
+    }
+
+    /// Puts the board back to how it was after `ply` plies, keeping the later moves.
+    private func show(ply: Int) {
+        guard frames.indices.contains(ply) else { return }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            pieces = frames[ply].pieces
+            position = frames[ply].position
+            lastMove = ply > 0 ? played[ply - 1] : nil
+        }
+    }
+
+    /// Takes back every move after `ply`.
+    private func rewind(to ply: Int) {
+        guard ply < played.count else { return }
+        played.removeLast(played.count - ply)
+        frames.removeLast(frames.count - ply - 1)
+        show(ply: ply)
+    }
+
+    /// Steps through a finished puzzle: -1 back, +1 forward. Stops at the puzzle's starting position.
+    func step(_ delta: Int) {
+        guard isFinished else { return }
+        let target = min(max(reviewPly + delta, 1), played.count)
+        guard target != reviewPly else { return }
+        reviewPly = target
+        arrow = nil
+        flash = nil
+        show(ply: target)
     }
 
     /// Called by the board when the user drops/clicks a piece onto a square.
@@ -187,7 +264,7 @@ final class PuzzleSession: ObservableObject {
         guard canInteract, let puzzle, position.isLegal(m) else { return }
         let gen = generation
         let before = position
-        let snapshot = (pieces, lastMove, played)
+        let ply = played.count
         selected = nil
         hintSquare = nil
         arrow = nil
@@ -196,48 +273,70 @@ final class PuzzleSession: ObservableObject {
         if position.isCheckmate { return accept(m, alternative: false) }
         if !offBook, index < puzzle.moves.count, m == puzzle.moves[index] { return accept(m, alternative: false) }
 
-        guard engine.isAvailable, settings.acceptEngineAlternatives || offBook else {
-            return reject(m, before: before, snapshot: snapshot, reason: "That's not the solution.")
+        // The engine both decides whether another move is good enough and supplies the reply that punishes a bad one.
+        let mayAccept = settings.acceptEngineAlternatives || offBook
+        guard engine.isAvailable, mayAccept || settings.showRefutation else {
+            return reject(m, ply: ply, verdict: Verdict(ok: false, reason: "That's not the solution."))
         }
         state = .checking
         feedback = .thinking("Asking the engine about \(before.san(m))…")
         let expected: Move? = offBook ? nil : puzzle.moves[index]
         Task {
-            let verdict = await judge(before: before, user: m, expected: expected)
+            var verdict = await judge(before: before, user: m, expected: expected)
             guard gen == generation else { return }
-            if verdict.ok {
+            if verdict.ok && mayAccept {
                 accept(m, alternative: expected != nil && m != expected)
             } else {
-                reject(m, before: before, snapshot: snapshot, reason: verdict.reason)
+                if verdict.ok {
+                    verdict = Verdict(ok: false, reason: "\(before.san(m)) is strong too, but the puzzle wants another move.")
+                }
+                if !settings.showRefutation { verdict.reply = nil }
+                reject(m, ply: ply, verdict: verdict)
             }
         }
     }
 
-    private func judge(before: Position, user: Move, expected: Move?) async -> (ok: Bool, reason: String) {
+    private struct Verdict {
+        var ok: Bool
+        var reason: String
+        /// The opponent's best answer to a move that throws the win away.
+        var reply: Move?
+        var replyVerb = "answers"
+    }
+
+    private func judge(before: Position, user: Move, expected: Move?) async -> Verdict {
         let san = before.san(user)
         let best: EngineResult?
         if let expected {
             best = await engine.search(before, only: [expected])
         } else {
             best = await engine.search(before)
-            if best?.bestMove == user { return (true, "") }
+            if best?.bestMove == user { return Verdict(ok: true, reason: "") }
         }
         let mine = await engine.search(before, only: [user])
-        guard let b = best?.score, let u = mine?.score else { return (false, "That's not the solution.") }
-        if Self.acceptable(user: u, best: b) { return (true, "") }
-        let reason: String
+        guard let b = best?.score, let u = mine?.score else { return Verdict(ok: false, reason: "That's not the solution.") }
+        if Self.acceptable(user: u, best: b) { return Verdict(ok: true, reason: "") }
+        var verdict = Verdict(ok: false, reason: "")
+        if let pv = mine?.pv, pv.count > 1, pv[0] == user { verdict.reply = pv[1] }
         switch u {
         case .mate(let n) where n < 0:
-            reason = "After \(san) you get mated in \(-n)."
+            verdict.reason = "After \(san) you get mated in \(-n)."
         case .mate:
-            reason = "\(san) mates, but there's a much faster win."
+            verdict.reason = "\(san) mates, but there's a much faster win."
+            verdict.reply = nil
         case .cp(let c):
             let ev = String(format: "%+.1f", Double(c) / 100)
-            if c < -150 { reason = "\(san) loses (engine: \(ev))." }
-            else if c < 150 { reason = "After \(san) it's roughly equal (\(ev)). There's more!" }
-            else { reason = "\(san) is OK (\(ev)) but there's a much stronger move." }
+            if c < -150 {
+                verdict.reason = "\(san) loses (engine: \(ev))."
+            } else if c < 150 {
+                verdict.reason = "After \(san) it's roughly equal (\(ev))."
+                verdict.replyVerb = "holds with"
+            } else {
+                verdict.reason = "\(san) is OK (\(ev)) but there's a much stronger move."
+                verdict.reply = nil
+            }
         }
-        return (false, reason)
+        return verdict
     }
 
     /// Accepts an alternative move when it is (nearly) as good as the best line.
@@ -262,14 +361,14 @@ final class PuzzleSession: ObservableObject {
 
         let gameOver = position.legalMoves().isEmpty
         if userMovesLeft <= 0 || gameOver || (!offBook && index >= (puzzle?.moves.count ?? 0)) {
-            return finish(success: !hadMistake && !usedHelp)
+            return finish()
         }
         feedback = .ok(alternative ? "That works too! Keep going…" : "Keep going…")
         state = .opponentMoving
         Task {
             try? await Task.sleep(for: .milliseconds(550))
             guard gen == generation, let reply = await opponentReply(), gen == generation else {
-                if gen == generation { finish(success: !hadMistake && !usedHelp) }
+                if gen == generation { finish() }
                 return
             }
             flash = nil
@@ -286,47 +385,76 @@ final class PuzzleSession: ObservableObject {
         return puzzle.moves[index]
     }
 
-    private func reject(_ m: Move, before: Position, snapshot: ([BoardPiece], Move?, [Move]), reason: String) {
+    private func reject(_ m: Move, ply: Int, verdict: Verdict) {
         let gen = generation
-        if !hadMistake {
-            hadMistake = true
-            if !resultRecorded { stats.recordFailed(); resultRecorded = true }
-        }
+        mistakes += 1
+        hadMistake = true
+        record(.failed)
         flash = SquareFlash(square: m.to, good: false)
-        feedback = .notOK(reason)
+        feedback = .notOK(verdict.reason)
         play("Basso")
         state = .checking
         Task {
-            try? await Task.sleep(for: .milliseconds(1000))
-            guard gen == generation else { return }
-            withAnimation(.easeInOut(duration: 0.2)) {
-                pieces = snapshot.0
-                lastMove = snapshot.1
-                position = before
+            if let reply = verdict.reply, position.isLegal(reply) {
+                // Show what the opponent does about it before taking the move back.
+                try? await Task.sleep(for: .milliseconds(650))
+                guard gen == generation else { return }
+                flash = nil
+                feedback = .notOK("\(verdict.reason) \(userColor.opposite.name) \(verdict.replyVerb) \(position.san(reply)).")
+                arrowIsThreat = true
+                withAnimation { arrow = reply }
+                try? await Task.sleep(for: .milliseconds(450))
+                guard gen == generation else { return }
+                apply(reply, sound: true)
+                try? await Task.sleep(for: .milliseconds(1400))
+            } else {
+                try? await Task.sleep(for: .milliseconds(1000))
             }
-            played = snapshot.2
+            guard gen == generation else { return }
+            arrow = nil
+            arrowIsThreat = false
             flash = nil
+            rewind(to: ply)
             state = .awaitingUser
+            if settings.maxMistakes > 0, mistakes >= settings.maxMistakes { showAnswer() }
         }
     }
 
-    private func finish(success: Bool, revealed: Bool = false) {
-        state = .finished(success: success)
+    /// Records the result once per puzzle. A failure is recorded as soon as it happens, so closing
+    /// or skipping afterwards doesn't hide it.
+    private func record(_ result: Outcome) {
+        guard !resultRecorded, let puzzle else { return }
+        resultRecorded = true
+        guard !isRetry else { return }
+        ratingChange = stats.record(puzzle, outcome: result, seedRating: settings.puzzleLevel.seedRating)
+    }
+
+    private func finish(revealed: Bool = false) {
+        let result: Outcome = (hadMistake || revealed) ? .failed : usedHelp ? .helped : .clean
+        record(result)
+        outcome = result
+        self.revealed = revealed
+        state = .finished(success: result == .clean)
         hintSquare = nil
-        if !resultRecorded {
-            success ? stats.recordSolved() : stats.recordFailed()
-            resultRecorded = true
-        }
+        arrow = nil
+        arrowIsThreat = false
+        reviewPly = played.count
         if let setupPosition {
             solutionLine = setupPosition.sanLine(Array(played.dropFirst()))
+            if offBook, let puzzle { bookLine = setupPosition.sanLine(Array(puzzle.moves.dropFirst())) }
         }
         if revealed {
             feedback = .failed("Here's how it goes.")
-        } else if success {
-            feedback = .solved("Clean solve. Nicely done.")
-            play("Hero")
         } else {
-            feedback = .solved("Solved, with a little help.")
+            switch result {
+            case .clean:
+                feedback = .solved("Clean solve. Nicely done.")
+                play("Hero")
+            case .helped:
+                feedback = .solved("Solved, with a hint.")
+            case .failed:
+                feedback = .solved("Solved after a miss.")
+            }
         }
     }
 
@@ -338,28 +466,31 @@ final class PuzzleSession: ObservableObject {
         return puzzle.moves[index]
     }
 
+    /// Each press gives a little more: the theme, then the piece, then the move.
     func hint() {
         guard canInteract else { return }
-        let gen = generation
         usedHelp = true
+        if hintLevel == 0, !themeHintShown, let labels = puzzle?.patternLabels, !labels.isEmpty {
+            themeHintShown = true
+            hintLevel = 1
+            feedback = .info("Hint · theme: \(labels.prefix(2).joined(separator: ", ")). Press again for the piece.")
+            return
+        }
+        let gen = generation
         state = .checking
         Task {
             let m = await expectedMove()
             guard gen == generation else { return }
             state = .awaitingUser
             guard let m, let piece = position.board[m.from] else { return }
-            if hintLevel == 0 {
-                hintLevel = 1
-                hintSquare = m.from
-                let names = ["pawn", "knight", "bishop", "rook", "queen", "king"]
-                var text = "Hint: use the \(piece.color.name.lowercased()) \(names[piece.kind.rawValue]) on \(Square.name(m.from))."
-                if let theme = puzzle?.themeLabels.first(where: { !["Opening", "Middlegame", "Endgame"].contains($0) }) {
-                    text += " Theme: \(theme)."
-                }
-                feedback = .info(text)
-            } else {
+            hintSquare = m.from
+            if hintLevel < 2 {
                 hintLevel = 2
-                hintSquare = m.from
+                let names = ["pawn", "knight", "bishop", "rook", "queen", "king"]
+                feedback = .info("Hint: use the \(piece.color.name.lowercased()) \(names[piece.kind.rawValue]) on \(Square.name(m.from)).")
+            } else {
+                hintLevel = 3
+                arrowIsThreat = false
                 arrow = m
                 feedback = .info("Hint: play the arrow move.")
             }
@@ -371,10 +502,11 @@ final class PuzzleSession: ObservableObject {
         generation += 1
         let gen = generation
         usedHelp = true
-        if !resultRecorded { stats.recordFailed(); resultRecorded = true }
+        record(.failed)
         state = .opponentMoving
         selected = nil
         hintSquare = nil
+        arrowIsThreat = false
         feedback = .info("Showing the solution…")
         Task {
             // If a wrong move is still on the board, let the take-back finish first.
@@ -395,12 +527,12 @@ final class PuzzleSession: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(450))
             }
             guard gen == generation else { return }
-            finish(success: false, revealed: true)
+            finish(revealed: true)
         }
     }
 
     func skip() {
-        if isInProgress && !resultRecorded { stats.recordSkipped() }
+        if isInProgress && !resultRecorded && !isRetry { stats.recordSkipped() }
         loadNext()
     }
 
